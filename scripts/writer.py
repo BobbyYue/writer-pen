@@ -280,7 +280,16 @@ def bridge(flow):
             'host_bridge': {'script': str(ROOT / 'scripts/writing_host.js'), 'function': 'runWritingHost',
                             'options': {'skillRoot': str(ROOT), 'run': paths['lifecycle'],
                                         'packets': str(path), 'nativeRun': paths['native']}},
-            'next': 'Invoke the bridge with actual host tools, then finish-review. Missing capabilities block; never synthesize returns.'}
+            'portable_bridge': {'script': str(ROOT / 'scripts/writing_host.py'),
+                                'prepare': ['python3', '-B', str(ROOT / 'scripts/writing_host.py'), 'prepare',
+                                            paths['lifecycle'], '--packets', str(path), '--native-run', paths['native']],
+                                'protocol': 'portable-subagent',
+                                'steps': ['prepare', 'claim', 'spawn(fork_context=false)', 'started --input', 'finish --input']},
+            'cli_bridge': {'script': str(ROOT / 'scripts/writing_execution.py'),
+                           'command': ['python3', '-B', str(ROOT / 'scripts/writing_execution.py'), 'review',
+                                       paths['lifecycle'], '--packets', str(path), '--native-run', paths['native']],
+                           'backends': ['codex', 'claude', 'custom']},
+            'next': 'Invoke host_bridge (Codex/JS adapter), portable_bridge (generic subagent host via writing_host.py), or cli_bridge (--backend codex|claude|custom), then finish-review. Missing capabilities block; never synthesize returns.'}
 
 
 def candidate(flow, args):

@@ -301,6 +301,72 @@ class ExecutionTests(unittest.TestCase):
         with execution.task(self.run) as task:
             self.assertEqual(task['batches']['1']['jobs']['reader']['attempts'], 2)
 
+    def test_portable_subagent_envelope_and_file_input_verify_cleanly(self):
+        import io
+        import writing_host
+        self.initialize(); self.candidate(); lifecycle.start_review(self.run, self.artifact)
+        packets = {r: self.save(r + '-packet.json', {'role': r}) for r in self.rules['roles']}
+        execution.register_packets(self.run, packets, self.plan)
+        # Complete all roles using portable-subagent envelope + --input file transport + conversation_id
+        for _ in range(2):
+            prepared = writing_host.prepare(self.run, packets)
+            for request in prepared['requests']:
+                writing_host.claim(self.run, request['attempt_id'])
+                spawn = {'conversation_id': 'PORTABLE-CONV-' + request['role'], 'host': 'antigravity'}
+                spawn_file = self.save('spawn-' + request['role'] + '.json', spawn)
+                buf = io.StringIO()
+                with patch.object(sys, 'argv', ['writing_host.py', 'started', str(self.run),
+                                                '--request', request['attempt_id'], '--input', str(spawn_file)]), \
+                     patch.object(sys, 'stdout', buf):
+                    self.assertEqual(writing_host.main(), 0)
+                self.assertEqual(json.loads(buf.getvalue())['agent_id'], spawn['conversation_id'])
+                result = {'verdict': 'PASS', 'reviewer_role': request['role'], 'checks': [{'result': 'PASS', 'reason': 'Synthetic'}],
+                          'blocking_issues': [], 'unsupported_claims': [], 'missing_coverage': [], 'required_fixes': []}
+                raw = {'protocol': 'portable-subagent', 'host': 'antigravity',
+                       'arguments': {'fork_context': False, 'message': Path(request['prompt']).read_text()},
+                       'spawn': spawn, 'result': {'completed': json.dumps(result)}}
+                raw_file = self.save('raw-' + request['role'] + '.json', raw)
+                buf = io.StringIO()
+                with patch.object(sys, 'argv', ['writing_host.py', 'finish', str(self.run),
+                                                '--request', request['attempt_id'], '--input', str(raw_file)]), \
+                     patch.object(sys, 'stdout', buf):
+                    self.assertEqual(writing_host.main(), 0)
+                self.assertEqual(json.loads(buf.getvalue())['status'], 'captured')
+        final = writing_host.prepare(self.run, packets)
+        self.assertTrue(final['complete'])
+        aggregate = self.save('portable-aggregate.json', {'status': 'pass', 'reader_value_receipt': {'reviews':
+            [execution.ref(p) for p in final['results'].values()]}})
+        lifecycle.finish_review(self.run, aggregate, 'pass')
+        verified = execution.verify_reviews(self.run, [aggregate])
+        self.assertEqual(set(verified['original_results']), set(self.rules['roles']))
+
+    def test_custom_cli_backend_runs_and_verifies_isolated_capture(self):
+        import os
+        runner = self.root / 'custom_runner.py'
+        runner.write_text(
+            'import json, os, pathlib, sys, uuid\n'
+            'prompt = sys.stdin.read()\n'
+            'role = json.loads(prompt.split("\\n\\n", 1)[1].split("\\n\\nFrozen", 1)[0])["role"]\n'
+            'cid = "CUSTOM-" + role + "-" + uuid.uuid4().hex[:8]\n'
+            'ans = {"verdict": "PASS", "reviewer_role": role, "answer_responses": [],\n'
+            '       "checks": [{"result": "PASS", "reason": "Synthetic custom backend"}],\n'
+            '       "blocking_issues": [], "unsupported_claims": [], "missing_coverage": [], "required_fixes": []}\n'
+            'pathlib.Path(os.environ["WRITER_PEN_ANSWER_PATH"]).write_text(json.dumps(ans), encoding="utf-8")\n'
+            'print(json.dumps({"type": "thread.started", "thread_id": cid}))\n',
+            encoding='utf-8',
+        )
+        self.initialize(); self.candidate(); lifecycle.start_review(self.run, self.artifact)
+        packets = {r: self.save(r + '-packet.json', {'role': r}) for r in self.rules['roles']}
+        execution.register_packets(self.run, packets, self.plan)
+        with patch.dict(os.environ, {'WRITER_PEN_CUSTOM_RUNNER': json.dumps([sys.executable, '-B', str(runner)])}):
+            dispatched = execution.dispatch(self.run, packets, backend='custom')
+        self.assertEqual(dispatched['status'], 'captured')
+        aggregate = self.save('custom-aggregate.json', {'status': 'pass', 'reader_value_receipt': {'reviews':
+            [execution.ref(p) for p in dispatched['results'].values()]}})
+        lifecycle.finish_review(self.run, aggregate, 'pass')
+        verified = execution.verify_reviews(self.run, [aggregate])
+        self.assertEqual(set(verified['original_results']), set(self.rules['roles']))
+
 
 if __name__ == '__main__':
     unittest.main()

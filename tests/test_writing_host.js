@@ -368,6 +368,66 @@ async function legacyLargeReturnProbe() {
   assert.equal(state, 'started'); assert.equal(spawned, 1); assert.equal(closed, 0); assert.equal(finishCalled, false);
 }
 
+async function portableAdapterProbe() {
+  let state = 'prepared', done = false, spawned = 0, closed = 0, lastRaw = null;
+  const files = new Map([['/portable/prompt', 'Portable isolated prompt']]);
+  const tools = {
+    async run_command({cmd}) {
+      if (cmd.includes('tempfile.mkstemp')) {
+        return {output: JSON.stringify({path: '/portable/transport-' + files.size + '.json'}), exit_code: 0};
+      }
+      if (cmd.includes("'prepare'")) {
+        return {output: JSON.stringify({round: 1, complete: done, results: done ? {reader: '/portable/result.json'} : {},
+          requests: done ? [] : [{role: 'reader', attempt_id: 'p1', status: state, prompt: '/portable/prompt',
+            spawn: state === 'started' ? {agent_id: 'conv-1', conversation_id: 'conv-1'} : null}]}), exit_code: 0};
+      }
+      if (cmd.includes("'claim'")) { state = 'launching'; return {output: JSON.stringify({status: 'launching'}), exit_code: 0}; }
+      const inputMatch = cmd.match(/'--input'\s+'([^']+)'/);
+      const payload = inputMatch ? JSON.parse(files.get(inputMatch[1])) : null;
+      if (cmd.includes("'started'")) { assert.equal(payload.agent_id, 'conv-1'); state = 'started'; return {output: JSON.stringify({status: 'started'}), exit_code: 0}; }
+      if (cmd.includes("'finish'")) {
+        assert.equal(payload.protocol, 'portable-subagent');
+        assert.equal(payload.arguments.fork_context, false);
+        assert.equal(payload.result.completed, '{"verdict":"pass"}');
+        lastRaw = payload; done = true; state = 'captured';
+        return {output: JSON.stringify({status: 'captured'}), exit_code: 0};
+      }
+      throw new Error('Unexpected portable cmd: ' + cmd);
+    },
+    async write_file({path: filePath, content}) { files.set(filePath, content); },
+    async read_file({path: filePath}) { return files.get(filePath); },
+    async invoke_subagent(args) { assert.equal(args.fork_context, false); spawned++; return {conversation_id: 'conv-1'}; },
+    async wait_agent({agent_id}) { assert.equal(agent_id, 'conv-1'); return {completed: '{"verdict":"pass"}', timed_out: false}; },
+    async close_agent() { closed++; return {}; }
+  };
+  const res = await scope.runWritingHost(tools, {skillRoot: '/portable/skill', run: '/portable/run', packets: '/portable/packets', hostName: 'antigravity'});
+  assert.equal(res.status, 'captured');
+  assert.equal(spawned, 1); assert.equal(closed, 1);
+  assert.equal(lastRaw.host, 'antigravity');
+}
+
+async function customAdapterOptionProbe() {
+  let state = 'prepared', done = false, calls = [];
+  const adapter = {
+    name: 'explicit-custom',
+    async command(args, input) {
+      calls.push(args[0]);
+      if (args[0] === 'prepare') return {round: 1, complete: done, results: done ? {reader: '/c/r.json'} : {},
+        requests: done ? [] : [{role: 'reader', attempt_id: 'c1', status: state, prompt: '/c/prompt'}]};
+      if (args[0] === 'claim') { state = 'launching'; return {}; }
+      if (args[0] === 'started') { assert.equal(input.agent_id, 'custom-1'); state = 'started'; return {}; }
+      if (args[0] === 'finish') { assert.equal(input.arguments.fork_context, false); done = true; state = 'captured'; return {}; }
+      throw new Error('Unexpected: ' + args[0]);
+    },
+    async readPrompt() { return 'Custom prompt'; },
+    async spawn(args) { assert.equal(args.fork_context, false); return {agent_id: 'custom-1'}; },
+    async wait(id) { return {status: {[id]: {completed: '{"verdict":"pass"}'}}, timed_out: false}; }
+  };
+  const res = await scope.runWritingHost({}, {skillRoot: '/c', run: '/c/run', packets: '/c/packets', adapter});
+  assert.equal(res.status, 'captured');
+  assert.deepEqual(calls, ['prepare', 'claim', 'started', 'finish', 'prepare']);
+}
+
 (async () => {
   await probe(false);
   await probe(true);
@@ -380,5 +440,7 @@ async function legacyLargeReturnProbe() {
   await importFailureProbe();
   await startedSaveFailureProbe();
   await legacyLargeReturnProbe();
-  process.stdout.write('PASS: 11 protocol probes; real file/subprocess large-payload transport, unchanged raw, private unique files, safe quoting, save/import failure retention, no respawn on recovery, legacy fallback, split output, uncertain launch and dependency scheduling\n');
+  await portableAdapterProbe();
+  await customAdapterOptionProbe();
+  process.stdout.write('PASS: 13 protocol probes; Codex native, portable subagent, custom adapter, file/subprocess large-payload transport, unchanged raw, private unique files, safe quoting, save/import failure retention, no respawn on recovery, legacy fallback, split output, uncertain launch and dependency scheduling\n');
 })().catch(error => { process.stderr.write(String(error.stack)); process.exitCode = 1; });

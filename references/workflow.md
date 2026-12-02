@@ -105,12 +105,21 @@ disposition. Counts are prompts for judgment, not scores or rewrite quotas.
 geometry when needed; neither bypasses reproducibility or layout requirements.
 
 Once the assessment validates, candidate registration and review-start return
-the exact professional/reader packets and `host_bridge` instructions. Load the
-returned `writing_host.js` and call `runWritingHost(tools, options)` with the
-returned options in the real host. It performs actual isolated calls and captures
-untouched returns. The wrapper itself calls no model. Missing host capabilities,
-malformed returns and uncertain launches are technical blocks, not passing
-reviews or new semantic rounds. Resume the same bridge; follow
+the exact professional/reader packets along with `host_bridge`, `portable_bridge`,
+and `cli_bridge` instructions:
+- **JS bridge (Codex or custom adapter):** load the pinned `writing_host.js` and
+  call `runWritingHost(tools, options)` (auto-detects Codex tools, portable subagent
+  tools, or an explicit `options.adapter`).
+- **Portable subagent hosts (Antigravity, Claude Code, Cursor, etc.):** run the
+  pinned `writing_host.py` (`prepare` → `claim` → isolated subagent call with
+  `fork_context: false` → `started --input` → `finish --input`) using the
+  `portable-subagent` capture envelope.
+- **Isolated CLI backend:** run `writing_execution.py review --backend codex|claude|custom`.
+
+All three adapters perform actual isolated calls and capture untouched returns;
+the wrapper itself calls no model. Missing host capabilities, malformed returns
+and uncertain launches are technical blocks, not passing reviews or new semantic
+rounds. Resume the same bridge; follow
 [managed execution recovery](writing-execution.md) for launch uncertainty and
 bounded technical retries. Do not launch a duplicate reviewer or fabricate a
 receipt. Reader packets exclude author intentions and other reviewers' opinions.

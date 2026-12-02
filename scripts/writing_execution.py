@@ -372,20 +372,9 @@ def validate_native_return(run, body, role, packet_path):
     need(not structural, 'Native return has malformed fields or invalid evidence; retry the technical return')
 
 
-def _invoke(prompt, directory, timeout):
-    """Capture one genuinely fresh Codex process; no resume or parent context."""
-    executable = shutil.which('codex')
-    need(executable, 'Codex CLI is unavailable; independent review cannot be attested')
-    directory = Path(directory)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
-    answer = directory / 'answer.json'
-    command = [executable, 'exec', '--skip-git-repo-check', '--ephemeral',
-               '--sandbox', 'read-only', '--color', 'never', '--json',
-               '--output-last-message', str(answer), '-']
-    # Retain the user's model/provider configuration; never silently choose a
-    # different model. A new process receives no parent conversation or resume ID.
+def _run_subprocess(command, prompt, directory, timeout, env=None):
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True, cwd=directory, start_new_session=True)
+                               stderr=subprocess.PIPE, text=True, cwd=directory, env=env, start_new_session=True)
     timed_out = False
     try:
         output, errors = process.communicate(prompt, timeout=timeout)
@@ -397,10 +386,115 @@ def _invoke(prompt, directory, timeout):
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             output, errors = process.communicate()
+    return process.returncode, output, errors, timed_out
+
+
+def _extract_event_identities(output):
+    identities = set()
+    for line in output.splitlines():
+        if not line.strip().startswith('{'):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get('type') == 'thread.started' and event.get('thread_id'):
+            identities.add(event['thread_id'])
+        elif event.get('context_id'):
+            identities.add(event['context_id'])
+        elif event.get('session_id') and not event.get('type'):
+            identities.add(event['session_id'])
+    return identities
+
+
+def _invoke_claude(prompt, directory, timeout):
+    """Capture one genuinely fresh Claude CLI process with no session persistence."""
+    executable = shutil.which('claude')
+    need(executable, 'Claude CLI is unavailable; independent review cannot be attested')
+    directory = Path(directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    answer = directory / 'answer.json'
+    command = [executable, '-p', '--output-format', 'json', '--no-session-persistence', '--permission-mode', 'plan']
+    returncode, output, errors, timed_out = _run_subprocess(command, prompt, directory, timeout)
+    stdout, stderr = directory / 'events.jsonl', directory / 'stderr.txt'
+    stderr.write_text(errors, encoding='utf-8')
+    need(not timed_out and returncode == 0 and output.strip(), 'Review process failed; raw diagnostic files were retained')
+    payload = json.loads(output)
+    need(isinstance(payload, dict), 'Claude CLI did not return a JSON envelope')
+    session_id = payload.get('session_id')
+    result_text = payload.get('result')
+    need(isinstance(session_id, str) and session_id.strip() and isinstance(result_text, str) and result_text.strip(),
+         'Claude CLI did not expose one actual fresh session identity and result')
+    answer.write_text(result_text, encoding='utf-8')
+    stdout.write_text(
+        json.dumps({'type': 'thread.started', 'thread_id': session_id, 'backend': 'claude'}, ensure_ascii=False) + '\n' + output.strip() + '\n',
+        encoding='utf-8',
+    )
+    return {'answer': ref(answer), 'events': ref(stdout), 'stderr': ref(stderr),
+            'context_id': session_id, 'agent_id': directory.name, 'returncode': returncode,
+            'command': command, 'executable': ref(executable), 'capture': 'fresh-cli-process', 'backend': 'claude'}
+
+
+def _invoke_custom(prompt, directory, timeout, runner=None):
+    """Capture one fresh custom CLI runner configured by WRITER_PEN_CUSTOM_RUNNER."""
+    import shlex
+    raw_runner = runner if runner is not None else os.environ.get('WRITER_PEN_CUSTOM_RUNNER', '')
+    if isinstance(raw_runner, str) and raw_runner.strip().startswith('['):
+        command = json.loads(raw_runner)
+    elif isinstance(raw_runner, str) and raw_runner.strip():
+        command = shlex.split(raw_runner)
+    elif isinstance(raw_runner, list):
+        command = list(raw_runner)
+    else:
+        command = []
+    need(isinstance(command, list) and command and all(isinstance(part, str) and part for part in command),
+         'Custom CLI backend requires WRITER_PEN_CUSTOM_RUNNER to specify an executable command')
+    executable = shutil.which(command[0]) or (command[0] if Path(command[0]).is_file() else None)
+    need(executable, 'Custom CLI executable is unavailable')
+    directory = Path(directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    answer = directory / 'answer.json'
+    env = dict(os.environ)
+    env['WRITER_PEN_ANSWER_PATH'] = str(answer)
+    env['WRITER_PEN_WORKDIR'] = str(directory)
+    full_command = [executable, *command[1:]]
+    returncode, output, errors, timed_out = _run_subprocess(full_command, prompt, directory, timeout, env=env)
     stdout, stderr = directory / 'events.jsonl', directory / 'stderr.txt'
     stdout.write_text(output, encoding='utf-8')
     stderr.write_text(errors, encoding='utf-8')
-    need(not timed_out and process.returncode == 0 and answer.is_file(), 'Review process failed; raw diagnostic files were retained')
+    need(not timed_out and returncode == 0 and answer.is_file(), 'Custom review process failed; raw diagnostic files were retained')
+    identities = _extract_event_identities(output)
+    need(len(identities) == 1, 'Custom CLI did not expose one actual fresh context identity')
+    return {'answer': ref(answer), 'events': ref(stdout), 'stderr': ref(stderr),
+            'context_id': identities.pop(), 'agent_id': directory.name, 'returncode': returncode,
+            'command': full_command, 'executable': ref(executable), 'capture': 'fresh-cli-process', 'backend': 'custom'}
+
+
+def _invoke(prompt, directory, timeout, backend=None):
+    """Capture one genuinely fresh CLI review process; no resume or parent context."""
+    selected = backend or os.environ.get('WRITER_PEN_REVIEW_CLI') or 'codex'
+    if selected == 'claude':
+        return _invoke_claude(prompt, directory, timeout)
+    if selected == 'custom':
+        return _invoke_custom(prompt, directory, timeout)
+    need(selected == 'codex', 'Unsupported review CLI backend: ' + str(selected))
+    executable = shutil.which('codex')
+    need(executable, 'Codex CLI is unavailable; independent review cannot be attested')
+    directory = Path(directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    answer = directory / 'answer.json'
+    command = [executable, 'exec', '--skip-git-repo-check', '--ephemeral',
+               '--sandbox', 'read-only', '--color', 'never', '--json',
+               '--output-last-message', str(answer), '-']
+    # Retain the user's model/provider configuration; never silently choose a
+    # different model. A new process receives no parent conversation or resume ID.
+    returncode, output, errors, timed_out = _run_subprocess(command, prompt, directory, timeout)
+    stdout, stderr = directory / 'events.jsonl', directory / 'stderr.txt'
+    stdout.write_text(output, encoding='utf-8')
+    stderr.write_text(errors, encoding='utf-8')
+    need(not timed_out and returncode == 0 and answer.is_file(), 'Review process failed; raw diagnostic files were retained')
     events = []
     for line in output.splitlines():
         try:
@@ -410,7 +504,7 @@ def _invoke(prompt, directory, timeout):
     identities = {e.get('thread_id') for e in events if e.get('type') == 'thread.started' and e.get('thread_id')}
     need(len(identities) == 1, 'CLI did not expose one actual fresh thread identity')
     return {'answer': ref(answer), 'events': ref(stdout), 'stderr': ref(stderr),
-            'context_id': identities.pop(), 'agent_id': directory.name, 'returncode': process.returncode,
+            'context_id': identities.pop(), 'agent_id': directory.name, 'returncode': returncode,
             'command': command, 'executable': ref(executable), 'capture': 'fresh-codex-process'}
 
 
@@ -462,7 +556,7 @@ def review_prompt(packet, dependencies):
     return prompt
 
 
-def _job(run, number, role, packet, dependencies, timeout, native_context=None):
+def _job(run, number, role, packet, dependencies, timeout, native_context=None, backend=None):
     packet_ref = ref(packet)
     with task(run, True) as state:
         batch = state['batches'][str(number)]
@@ -491,7 +585,7 @@ def _job(run, number, role, packet, dependencies, timeout, native_context=None):
     directory = Path(run) / 'execution' / ('round-' + str(number)) / (role + '-' + attempt_id)
     prompt = review_prompt(packet, dependencies)
     try:
-        captured = _invoke(prompt, directory, timeout)
+        captured = _invoke(prompt, directory, timeout) if backend is None else _invoke(prompt, directory, timeout, backend=backend)
         return commit_capture(run, number, role, attempt_id, captured, packet, dependencies, native_context)
     except BaseException:
         with task(run, True) as state:
@@ -577,7 +671,7 @@ def prepare_dispatch(run, packets, native_run=None):
     return number, artifact, native_context
 
 
-def dispatch(run, packets, timeout=420, native_run=None):
+def dispatch(run, packets, timeout=420, native_run=None, backend=None):
     """Run only missing jobs; semantic revision batches and technical retries differ."""
     number, artifact, native_context = prepare_dispatch(run, packets, native_run)
     rules = policy()
@@ -589,7 +683,7 @@ def dispatch(run, packets, timeout=420, native_run=None):
             for role in ready:
                 pending.remove(role)
                 inputs = {r: finished[r] for r in dependencies.get(role, [])}
-                running[pool.submit(_job, run, number, role, packets[role], inputs, timeout, native_context)] = role
+                running[pool.submit(_job, run, number, role, packets[role], inputs, timeout, native_context, backend)] = role
             need(running, 'Review dependency graph is cyclic')
             done, _ = wait(running, return_when=FIRST_COMPLETED)
             errors = []
@@ -661,7 +755,7 @@ def verify_reviews(run, result_paths, method='independent', scoped_bindings=None
                 if job.get('status') != 'captured':
                     continue
                 captured = job['captured']
-                need(captured['capture'] in {'fresh-codex-process', 'fresh-native-tools'} and captured['returncode'] == 0, 'Review has no successful captured process')
+                need(captured['capture'] in {'fresh-codex-process', 'fresh-cli-process', 'fresh-native-tools'} and captured['returncode'] == 0, 'Review has no successful captured process')
                 for item in (job['packet'], job['result'], captured['answer'], captured['events'], captured['stderr']):
                     need(ref(item['path']) == item, 'Original dispatch evidence changed')
                     evidence.add(item['path'])
@@ -673,8 +767,8 @@ def verify_reviews(run, result_paths, method='independent', scoped_bindings=None
                     import writing_host
                     writing_host.verify_capture(captured, job)
                 else:
-                    events = [json.loads(line) for line in Path(captured['events']['path']).read_text().splitlines() if line.strip().startswith('{')]
-                    need(any(e.get('type') == 'thread.started' and e.get('thread_id') == captured['context_id'] for e in events), 'Captured identity is not in the original process events')
+                    identities = _extract_event_identities(Path(captured['events']['path']).read_text(encoding='utf-8'))
+                    need(captured['context_id'] in identities, 'Captured identity is not in the original process events')
                 native_body = load(job['result']['path'])
                 stamped = _stamp_identity(load(captured['answer']['path']), captured['context_id'], role,
                     job['packet']['path'], {r: d['path'] for r, d in job.get('dependencies', {}).items()},
@@ -779,6 +873,7 @@ def main():
     review.add_argument('--packets', required=True, help='JSON object mapping exact role names to native packet paths')
     review.add_argument('--timeout', type=int, default=420)
     review.add_argument('--native-run', help='Writer-pen native run; other profiles omit it')
+    review.add_argument('--backend', choices=('codex', 'claude', 'custom'), help='Isolated CLI backend (defaults to WRITER_PEN_REVIEW_CLI or codex)')
     output = subs.add_parser('deliver'); output.add_argument('run')
     output.add_argument('--arguments', required=True, help='JSON array of the original native checked-exit arguments')
     packets = subs.add_parser('packets'); packets.add_argument('run')
@@ -793,7 +888,7 @@ def main():
         elif args.command == 'stats':
             result = performance_summary(args.run)
         elif args.command == 'review':
-            result = dispatch(args.run, load(args.packets), args.timeout, args.native_run)
+            result = dispatch(args.run, load(args.packets), args.timeout, args.native_run, args.backend)
         elif args.command == 'packets':
             import writing_lifecycle
             values = packet_map(args.run, args.source)

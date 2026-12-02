@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.9.0 - 2026-12-02
+
+- Decouple host review transport from Codex-only tooling: refactor `scripts/writing_host.js` into pluggable host adapters (`createCodexAdapter`, `createPortableAdapter`, and explicit `options.adapter`), add `--input` JSON file payloads and the `portable-subagent` capture envelope to `scripts/writing_host.py`, add `--backend codex|claude|custom` isolated CLI backends to `scripts/writing_execution.py`, and expose `portable_bridge` and `cli_bridge` alongside `host_bridge` in `scripts/writer.py`.
+- Relax two non-critical schema checks in `scripts/review_findings.py` that previously blocked valid professional reviews: allow multiple distinct quotes for the same registered baseline ID in `revision_effects.baseline_evidence` (still rejecting verbatim `(id, quote)` duplicates and unregistered baselines), and allow non-`paragraph_rhythm` `trial.current` passages that sit inside a checked quote or between `before_quote` and `after_quote` (preserving boundary coverage for `paragraph_rhythm` and exact current-draft anchors).
+- Streamline `SKILL.md` (reducing entry density while preserving all routing rules, anchors and reference links) and elevate nonfiction profiles (`references/nonfiction-profile.md`) to a standalone top-level track with its own lightweight record/delivery workflow instead of routing through `references/creative-copywriting.md`.
+- Add regression tests in `tests/test_review_coverage.py`, `tests/test_writing_execution.py` and `tests/test_writing_host.js`. Historical examples and their acceptance notices remain unchanged; this release stays a prerelease and synthetic transport tests do not replace live end-to-end model verification.
+
 ## 2.8.0 - 2026-11-16
 
 - Add the nonfiction profile guidance and synthetic cases. Compare the impression left by a résumé with source-backed decisions, test chapter titles against the actions on the page, and distinguish editorial fact checks from independent reader interpretations.

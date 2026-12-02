@@ -192,6 +192,37 @@ class CoverageTests(unittest.TestCase):
         check['disposition'] = 'not-applicable'
         self.assertTrue(findings.validate_development(body, TEXT, baselines=baselines))
 
+    def test_baseline_evidence_allows_multiple_distinct_quotes_for_same_baseline(self):
+        source_text = '他第一次把车票夹进笔记本。后来他又把车票塞回了抽屉最底层。'
+        baselines = [dict(id='source:1', text=source_text, sha256=hashlib.sha256(source_text.encode()).hexdigest())]
+        body = self.body()
+        check = body['development_response']['checks']['revision_effects']
+        check['baseline_evidence'] = [
+            dict(id='source:1', sha256=baselines[0]['sha256'], quote='他第一次把车票夹进笔记本。', reason='Opening baseline anchor.'),
+            dict(id='source:1', sha256=baselines[0]['sha256'], quote='后来他又把车票塞回了抽屉最底层。', reason='Closing baseline anchor.'),
+        ]
+        self.assertEqual(findings.validate_development(body, TEXT, baselines=baselines), [])
+        # Verbatim duplicate (id, quote) must still be rejected.
+        dup = copy.deepcopy(body)
+        dup['development_response']['checks']['revision_effects']['baseline_evidence'][1]['quote'] = '他第一次把车票夹进笔记本。'
+        self.assertTrue(findings.validate_development(dup, TEXT, baselines=baselines))
+
+    def test_local_trial_between_checked_quotes_and_subpassage_are_accepted(self):
+        long_text = '旧票\n\n他站在门外犹豫了一会儿。\n\n楼道灯灭了，他摸黑掏出钥匙。\n\n屋里桌子空着，车票还在信下面。\n\n窗外下起了雨。'
+        body = dict(role='professional', verdict='pass', issues=[], development_response=structural_development(long_text))
+        check = body['development_response']['checks']['language_detail']
+        check.update(before_quote='他站在门外犹豫了一会儿。', after_quote='屋里桌子空着，车票还在信下面。')
+        # Passage strictly between before_quote and after_quote (the Zhouyijian case)
+        check['comparison'] = dict(needed=True, reason='Compare the middle transition.',
+                                   trial=structural_trial('楼道灯灭了，他摸黑掏出钥匙。'))
+        self.assertEqual(findings.validate_development(body, long_text), [])
+        # Focused sub-passage inside before_quote
+        check['comparison']['trial'] = structural_trial('犹豫了一会儿')
+        self.assertEqual(findings.validate_development(body, long_text), [])
+        # Unrelated passage outside the [before_quote, after_quote] span must still fail
+        check['comparison']['trial'] = structural_trial('窗外下起了雨。')
+        self.assertTrue(findings.validate_development(body, long_text))
+
 
 class CoverageIntegrationTests(unittest.TestCase):
     def setUp(self):

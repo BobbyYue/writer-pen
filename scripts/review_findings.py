@@ -41,9 +41,10 @@ GUIDANCE = (
     '2 a text-supported reading, null only for not-applicable. Reuse the observation '
     'and quotes as its rationale. Do not average levels or derive verdict from them. '
     'When needed is true and disposition is supported, supply a real trial with current, '
-    'alternative, gain, loss and attention_cost. trial.current must include a checked '
-    'quote and the actual edit context. For paragraph_rhythm it must include BOTH '
-    'boundary quotes so the merge/split is actually compared. Other local trials '
+    'alternative, gain, loss and attention_cost. trial.current must be an exact current-draft '
+    'passage anchored to the checked span (covering a checked quote, a sub-passage inside it, '
+    'or a local passage between before_quote and after_quote). For paragraph_rhythm it must '
+    'include BOTH boundary quotes so the merge/split is actually compared. Other local trials '
     'need not copy all intervening text; use the paired quotes and observation '
     'to explain the related consequence. '
     'For pure paragraph changes use kind:paragraphing. When needed is true but comparison '
@@ -52,8 +53,9 @@ GUIDANCE = (
     'When no comparison is needed, explain why for this text and leave trial null. '
     'revision_effects also returns baseline_evidence [{id,sha256,quote,reason}]. '
     'Use exact supplied source:1 and candidate:previous evidence when available; '
-    'cover both when both exist. Do not cite the current draft as its own baseline '
-    'or invent an earlier version. Without supplied baselines, use an empty list. '
+    'cover both when both exist. Multiple distinct quotes from the same registered baseline ID '
+    'are allowed; avoid verbatim duplicate (id, quote) entries. Do not cite the current draft '
+    'as its own baseline or invent an earlier version. Without supplied baselines, use an empty list. '
     'These same binding rules apply to every check in the same return. Any child '
     'blocker requires verdict fail and parent disposition blocker; a child '
     'editorial requires parent disposition editorial or blocker. A supported or '
@@ -261,6 +263,27 @@ def _validate_development_item(body, value, text, label, quote_fields):
     return errors
 
 
+def _trial_anchored_to_check(current_trial, anchors, text):
+    """Allow a local trial that covers a quote, sits inside one, or lies between before/after quotes."""
+    if not isinstance(current_trial, str) or not current_trial.strip():
+        return False
+    valid_anchors = [q for q in anchors if isinstance(q, str) and q]
+    if any(q in current_trial or current_trial in q for q in valid_anchors):
+        return True
+    if text is None or len(valid_anchors) < 2 or current_trial not in text:
+        return False
+    before_matches = list(re.finditer(re.escape(valid_anchors[0]), text))
+    after_matches = list(re.finditer(re.escape(valid_anchors[1]), text))
+    trial_matches = list(re.finditer(re.escape(current_trial), text))
+    for before in before_matches:
+        for after in after_matches:
+            span_start = min(before.start(), after.start())
+            span_end = max(before.end(), after.end())
+            if any(span_start <= match.start() and match.end() <= span_end for match in trial_matches):
+                return True
+    return False
+
+
 def validate_development(body, text=None, role='professional', baselines=None):
     """Check review coverage, anchors and links, not whether development works."""
     if role != 'professional':
@@ -301,10 +324,9 @@ def validate_development(body, text=None, role='professional', baselines=None):
             trial_text = text if text is not None else trial.get('current', '') if isinstance(trial, dict) else ''
             anchors = [item.get(k) for k in ('before_quote', 'after_quote') if isinstance(item.get(k), str)]
             current_trial = trial.get('current', '') if isinstance(trial, dict) else ''
-            matching = [q for q in anchors if isinstance(current_trial, str) and q in current_trial]
-            errors.extend(label + ': ' + error for error in validate_trial(trial, trial_text, matching[0] if matching else None))
-            if not matching:
-                errors.append(label + ': trial.current must cover a checked passage')
+            errors.extend(label + ': ' + error for error in validate_trial(trial, trial_text))
+            if not _trial_anchored_to_check(current_trial, anchors, text):
+                errors.append(label + ': trial.current must cover or lie within the checked passage span')
             if name == 'paragraph_rhythm' and isinstance(current_trial, str) and any(q not in current_trial for q in anchors):
                 errors.append(label + ': trial.current must cover both inspected quotes')
         elif not comparison['needed'] and comparison['trial'] is not None:
@@ -312,8 +334,11 @@ def validate_development(body, text=None, role='professional', baselines=None):
         elif comparison.get('trial') is not None:
             trial = comparison['trial']
             trial_text = text if text is not None else trial.get('current', '') if isinstance(trial, dict) else ''
-            before = item.get('before_quote') if isinstance(item.get('before_quote'), str) else None
-            errors.extend(label + ': ' + error for error in validate_trial(trial, trial_text, before))
+            anchors = [item.get(k) for k in ('before_quote', 'after_quote') if isinstance(item.get(k), str)]
+            current_trial = trial.get('current', '') if isinstance(trial, dict) else ''
+            errors.extend(label + ': ' + error for error in validate_trial(trial, trial_text))
+            if not _trial_anchored_to_check(current_trial, anchors, text):
+                errors.append(label + ': trial.current must cover or lie within the checked passage span')
         if name in ('language_detail', 'paragraph_rhythm', 'title_opening_ending') and item.get('disposition') == 'not-applicable':
             errors.append(label + ' still requires review for prose, a single paragraph or an untitled work')
         if name == 'revision_effects':
@@ -321,23 +346,25 @@ def validate_development(body, text=None, role='professional', baselines=None):
             if not isinstance(evidence, list):
                 errors.append(label + '.baseline_evidence must be an explicit list')
             else:
-                seen = set()
+                seen_ids, seen_pairs = set(), set()
                 available = {b['id']: b for b in baselines or []}
                 for anchor in evidence:
                     if not isinstance(anchor, dict) or any(not isinstance(anchor.get(k), str) or not anchor[k].strip()
                                                           for k in ('id', 'sha256', 'quote', 'reason')):
                         errors.append(label + '.baseline_evidence has incomplete fields')
                         continue
-                    if anchor['id'] in seen or not re.fullmatch('[a-f0-9]{64}', anchor['sha256']):
-                        errors.append(label + '.baseline_evidence needs unique IDs and exact hashes')
-                    seen.add(anchor['id'])
+                    pair = (anchor['id'], anchor['quote'])
+                    if pair in seen_pairs or not re.fullmatch('[a-f0-9]{64}', anchor['sha256']):
+                        errors.append(label + '.baseline_evidence needs distinct quotes and exact hashes')
+                    seen_ids.add(anchor['id'])
+                    seen_pairs.add(pair)
                     baseline = available.get(anchor['id'])
                     if baselines is not None and not baseline:
                         errors.append(label + '.baseline_evidence refers to an unregistered baseline')
                     if baseline and (baseline['sha256'] != anchor['sha256'] or anchor['quote'] not in baseline['text']):
                         errors.append(label + '.baseline_evidence does not match the registered baseline')
                 if baselines is not None:
-                    if not set(available) <= seen:
+                    if not set(available) <= seen_ids:
                         errors.append(label + '.baseline_evidence must cover each registered baseline')
                     if not available and evidence:
                         errors.append(label + '.baseline_evidence cannot invent an earlier version')
